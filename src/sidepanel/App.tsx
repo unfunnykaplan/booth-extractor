@@ -809,10 +809,11 @@ export function App() {
     setBugSending(true);
     setBugResult(null);
     try {
-      const res = await fetch('https://www.yourinterpreter.eu/api/booth-bug-report', {
+      const res = await fetch('https://www.yourinterpreter.eu/api/booth-pl-match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          action: 'bug-report',
           source: 'booth-extractor',
           description: bugText.trim(),
           replyEmail: bugEmail.trim() || undefined,
