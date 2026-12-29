@@ -191,6 +191,12 @@ export function App() {
   const muxAbortRef = useRef<AbortController | null>(null);
 
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [bugOpen, setBugOpen] = useState(false);
+  const [bugText, setBugText] = useState('');
+  const [bugEmail, setBugEmail] = useState('');
+  const [bugIncludeDiag, setBugIncludeDiag] = useState(true);
+  const [bugSending, setBugSending] = useState(false);
+  const [bugResult, setBugResult] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
   const probedIdsRef = useRef<Set<string>>(new Set());
 
@@ -793,6 +799,54 @@ export function App() {
     }
   };
 
+  const handleSendBugReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bugText.trim()) {
+      setBugResult({ tone: 'error', text: 'Please describe the issue.' });
+      return;
+    }
+
+    setBugSending(true);
+    setBugResult(null);
+    try {
+      const res = await fetch('https://www.yourinterpreter.eu/api/booth-bug-report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'booth-extractor',
+          description: bugText.trim(),
+          replyEmail: bugEmail.trim() || undefined,
+          pageUrl: metadata.pageUrl,
+          userAgent: navigator.userAgent,
+          diagnostics: bugIncludeDiag
+            ? {
+                extensionVersion: chrome.runtime.getManifest().version,
+                tabTitle: metadata.title,
+                detectedSubtitles: subtitleTracks.length,
+                detectedAudioStreams: audioTracks.length,
+                selectedOriginalSub: selectedOriginalSub?.label ?? null,
+                selectedInterpSub: selectedInterpSub?.label ?? null,
+                selectedInterpAudio: selectedInterpAudio?.label ?? null,
+              }
+            : undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setBugText('');
+      setBugResult({ tone: 'success', text: 'Sent to mykhailo@yourinterpreter.eu. Thank you.' });
+    } catch (err) {
+      setBugResult({
+        tone: 'error',
+        text: err instanceof Error ? `Failed: ${err.message}` : 'Failed to send report.',
+      });
+    } finally {
+      setBugSending(false);
+    }
+  };
+
   const hostLabel = useMemo(() => {
     if (metadata.source === 'un-web-tv') return 'UN Web TV';
     try {
@@ -1004,8 +1058,71 @@ export function App() {
         </div>
       )}
 
+      {/* Report Bug */}
+      <section className="panel-card p-2.5 mt-auto flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-muted">Found an issue?</span>
+          <button
+            type="button"
+            onClick={() => {
+              setBugOpen((v) => !v);
+              setBugResult(null);
+            }}
+            className="px-2 py-0.5 text-[11px] font-medium panel-subtle cursor-pointer"
+          >
+            {bugOpen ? 'Close' : 'Report bug'}
+          </button>
+        </div>
+
+        {bugOpen && (
+          <form onSubmit={(e) => void handleSendBugReport(e)} className="flex flex-col gap-2">
+            <textarea
+              rows={3}
+              value={bugText}
+              onChange={(e) => setBugText(e.target.value)}
+              placeholder="What went wrong? (e.g. missing track, wrong language…)"
+              required
+              className="w-full p-2 text-xs panel-select"
+            />
+            <input
+              type="email"
+              value={bugEmail}
+              onChange={(e) => setBugEmail(e.target.value)}
+              placeholder="Your email (optional, for a reply)"
+              className="w-full px-2 py-1 text-xs panel-select"
+            />
+            <label className="flex items-center gap-1.5 text-[11px] text-muted cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bugIncludeDiag}
+                onChange={(e) => setBugIncludeDiag(e.target.checked)}
+              />
+              <span>Include current page URL &amp; detected track info</span>
+            </label>
+            <button
+              type="submit"
+              disabled={bugSending}
+              className="py-1.5 px-2.5 text-xs font-medium bg-teal-700 hover:bg-teal-800 text-white cursor-pointer disabled:opacity-40"
+            >
+              {bugSending ? 'Sending…' : 'Send bug report'}
+            </button>
+            {bugResult && (
+              <div
+                className={`p-2 text-[11px] border ${
+                  bugResult.tone === 'error'
+                    ? 'border-red-500/60 bg-red-500/10 text-red-700 dark:text-red-300'
+                    : 'border-emerald-500/60 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                }`}
+              >
+                {bugResult.text}
+              </div>
+            )}
+          </form>
+        )}
+      </section>
+
       {/* Collapsible Dev Section */}
-      <details className="panel-card p-2.5 mt-auto">
+      <details className="panel-card p-2.5">
         <summary className="text-xs font-medium cursor-pointer select-none">
           Dev — Booth Payload Listener Snippet
         </summary>
