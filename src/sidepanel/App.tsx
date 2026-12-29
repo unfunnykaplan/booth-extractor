@@ -135,10 +135,14 @@ async function fetchSubtitleAsSrt(
 
   if (raw === null && tabId !== null) {
     try {
-      const resp = (await chrome.tabs.sendMessage(tabId, {
-        type: 'FETCH_SUBTITLE_SAMPLE',
-        url: track.url,
-      })) as { ok?: boolean; text?: string } | undefined;
+      const resp = (await chrome.tabs.sendMessage(
+        tabId,
+        {
+          type: 'FETCH_SUBTITLE_SAMPLE',
+          url: track.url,
+        },
+        { frameId: 0 }
+      )) as { ok?: boolean; text?: string } | undefined;
       if (resp?.ok && resp.text) raw = resp.text;
     } catch {
       // Ignore
@@ -281,19 +285,23 @@ export function App() {
       if (fallbackUrl.startsWith('http://') || fallbackUrl.startsWith('https://')) {
         let domResp: { ok?: boolean; metadata?: PageMetadata; tracks?: DetectedTrack[] } | null = null;
         try {
-          domResp = (await chrome.tabs.sendMessage(tabId, {
-            type: 'SCAN_DOM_MEDIA',
-          })) as { ok: boolean; metadata?: PageMetadata; tracks?: DetectedTrack[] };
+          domResp = (await chrome.tabs.sendMessage(
+            tabId,
+            { type: 'SCAN_DOM_MEDIA' },
+            { frameId: 0 }
+          )) as { ok: boolean; metadata?: PageMetadata; tracks?: DetectedTrack[] };
         } catch {
-          // Tab predated extension reload — inject content.js and retry
+          // Tab predated extension reload — inject content.js into top frame and retry
           try {
             await chrome.scripting.executeScript({
-              target: { tabId, allFrames: true },
+              target: { tabId, frameIds: [0] },
               files: ['content.js'],
             });
-            domResp = (await chrome.tabs.sendMessage(tabId, {
-              type: 'SCAN_DOM_MEDIA',
-            })) as { ok: boolean; metadata?: PageMetadata; tracks?: DetectedTrack[] };
+            domResp = (await chrome.tabs.sendMessage(
+              tabId,
+              { type: 'SCAN_DOM_MEDIA' },
+              { frameId: 0 }
+            )) as { ok: boolean; metadata?: PageMetadata; tracks?: DetectedTrack[] };
           } catch {
             // Restricted page (chrome://, Web Store, etc.)
           }
@@ -380,10 +388,14 @@ export function App() {
           }
           if (!text) {
             try {
-              const resp = (await chrome.tabs.sendMessage(tabId, {
-                type: 'FETCH_SUBTITLE_SAMPLE',
-                url: m3u8.url,
-              })) as { ok?: boolean; text?: string } | undefined;
+              const resp = (await chrome.tabs.sendMessage(
+                tabId,
+                {
+                  type: 'FETCH_SUBTITLE_SAMPLE',
+                  url: m3u8.url,
+                },
+                { frameId: 0 }
+              )) as { ok?: boolean; text?: string } | undefined;
               if (resp?.ok && resp.text) text = resp.text;
             } catch {
               // skip
@@ -484,11 +496,15 @@ export function App() {
           }
           // Fallback: fetch from the active tab's content script (keeps page Referer/cookies)
           try {
-            const resp = (await chrome.tabs.sendMessage(tabId, {
-              type: 'FETCH_SUBTITLE_SAMPLE',
-              url: t.url,
-              maxBytes: 32_768,
-            })) as { ok?: boolean; text?: string } | undefined;
+            const resp = (await chrome.tabs.sendMessage(
+              tabId,
+              {
+                type: 'FETCH_SUBTITLE_SAMPLE',
+                url: t.url,
+                maxBytes: 32_768,
+              },
+              { frameId: 0 }
+            )) as { ok?: boolean; text?: string } | undefined;
             if (resp?.ok && resp.text) {
               return probeSubtitleTrack(t, resp.text);
             }

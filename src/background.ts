@@ -91,20 +91,49 @@ async function mergeTracksForTab(tabId: number, incoming: DetectedTrack[]): Prom
         byPathKey.set(pathKey, track.id);
         changed = true;
       } else {
-        const shouldUpgrade =
-          (existing.source !== 'hls-master' && track.source === 'hls-master') ||
-          (existing.source === 'webRequest' && track.source !== 'webRequest') ||
-          (!existing.language && Boolean(track.language)) ||
-          (!existing.preview && Boolean(track.preview)) ||
-          (track.isHlsMaster && !existing.isHlsMaster);
+        const nextLanguage = track.language || existing.language;
+        const nextPreview = track.preview || existing.preview;
+        const nextPreviewFull = track.previewFull || existing.previewFull;
+        const nextSource =
+          track.source === 'hls-master' || existing.source === 'hls-master'
+            ? 'hls-master'
+            : existing.source;
+        const nextIsMaster = Boolean(track.isHlsMaster || existing.isHlsMaster);
 
-        if (shouldUpgrade) {
+        // Never overwrite a probed preview or HLS-master label with a raw dom/webRequest filename
+        let nextLabel = existing.label;
+        if (track.preview) {
+          nextLabel = track.label;
+        } else if (existing.preview) {
+          nextLabel = existing.label;
+        } else if (track.source === 'hls-master') {
+          nextLabel = track.label;
+        } else if (existing.source === 'hls-master') {
+          nextLabel = existing.label;
+        } else if (track.language && !existing.language) {
+          nextLabel = track.label;
+        } else if (track.isHlsMaster && !existing.isHlsMaster) {
+          nextLabel = track.label;
+        }
+
+        const didChange =
+          nextLanguage !== existing.language ||
+          nextPreview !== existing.preview ||
+          nextPreviewFull !== existing.previewFull ||
+          nextLabel !== existing.label ||
+          nextSource !== existing.source ||
+          nextIsMaster !== Boolean(existing.isHlsMaster);
+
+        if (didChange) {
           byId.set(existing.id, {
             ...existing,
-            ...track,
-            id: existing.id,
-            url: existing.url,
-            detectedAt: existing.detectedAt,
+            language: nextLanguage,
+            preview: nextPreview,
+            previewFull: nextPreviewFull,
+            label: nextLabel,
+            source: nextSource,
+            isHlsMaster: nextIsMaster,
+            parentUrl: track.parentUrl || existing.parentUrl,
           });
           changed = true;
         }
