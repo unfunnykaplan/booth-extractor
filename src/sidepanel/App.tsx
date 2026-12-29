@@ -1059,25 +1059,36 @@ export function App() {
       )}
 
       {/* Report Bug */}
-      <section className="panel-card p-2.5 mt-auto flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] text-muted">Found an issue?</span>
+      <section className="mt-auto flex flex-col gap-2">
+        {!bugOpen ? (
           <button
             type="button"
             onClick={() => {
-              setBugOpen((v) => !v);
+              setBugOpen(true);
               setBugResult(null);
             }}
-            className="px-2 py-0.5 text-[11px] font-medium panel-subtle cursor-pointer"
+            className="w-full py-1.5 px-2.5 text-xs font-medium panel-card cursor-pointer text-muted hover:opacity-90"
           >
-            {bugOpen ? 'Close' : 'Report bug'}
+            Report a bug
           </button>
-        </div>
-
-        {bugOpen && (
-          <form onSubmit={(e) => void handleSendBugReport(e)} className="flex flex-col gap-2">
+        ) : (
+          <form onSubmit={(e) => void handleSendBugReport(e)} className="panel-card p-2.5 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold">Report a bug</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setBugOpen(false);
+                  setBugResult(null);
+                }}
+                className="px-2 py-0.5 text-[11px] panel-subtle cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
             <textarea
               rows={3}
+              autoFocus
               value={bugText}
               onChange={(e) => setBugText(e.target.value)}
               placeholder="What went wrong? (e.g. missing track, wrong language…)"
