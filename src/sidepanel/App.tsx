@@ -636,10 +636,11 @@ export function App() {
       if (trimmedContributor) {
         chrome.storage.local.set({ boothContributorName: trimmedContributor }).catch(() => {});
       }
-      const res = await fetch('https://www.yourinterpreter.eu/api/booth-community', {
+      const res = await fetch('https://www.yourinterpreter.eu/api/booth-pl-match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          action: 'community-submit',
           title: payload.title,
           sourceLang: payload.sourceLang || 'EN',
           targetLang: payload.targetLang || 'UK',
