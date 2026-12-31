@@ -561,6 +561,33 @@ export function App() {
       });
   }, [activeTabId, subtitleTracks]);
 
+  // Auto-select Original Audio Track when a matching source-language audio track is detected
+  useEffect(() => {
+    if (originalMediaUrl || audioTracks.length < 2) return;
+    const srcLang = (
+      selectedOriginalSub?.language ||
+      extractLanguageCode(selectedOriginalSub?.url || '', selectedOriginalSub?.label) ||
+      ''
+    ).toLowerCase();
+    const candidates = audioTracks.filter((t) => t.url !== interpAudioUrl && !t.isHlsMaster);
+    if (candidates.length === 0) return;
+
+    let match: DetectedTrack | undefined;
+    if (srcLang) {
+      match = candidates.find(
+        (t) =>
+          (t.language || '').toLowerCase() === srcLang ||
+          extractLanguageCode(t.url, t.label).toLowerCase() === srcLang
+      );
+    }
+    if (!match) {
+      match = candidates.find((t) => /\b(floor|orig|original)\b/i.test(t.label));
+    }
+    if (match) {
+      setOriginalMediaUrl(match.url);
+    }
+  }, [audioTracks, selectedOriginalSub, interpAudioUrl, originalMediaUrl]);
+
   // Clear selections if a selected URL is no longer in the list
   useEffect(() => {
     if (originalSubUrl && !subtitleTracks.some((t) => t.url === originalSubUrl)) {
@@ -1076,13 +1103,20 @@ export function App() {
 
         <TrackSelectField
           id="original-media"
-          label="Original Video / Audio Track"
+          label="Original / Floor Audio Track"
           optional
-          tracks={allMediaTracks}
+          tracks={audioTracks.length > 0 ? audioTracks : allMediaTracks}
           value={originalMediaUrl}
           onChange={setOriginalMediaUrl}
-          emptyOptionLabel="(None — optional)"
+          emptyOptionLabel="(None — pick for dual-track playback)"
         />
+
+        {selectedInterpAudio && !selectedOriginalMedia && audioTracks.length >= 2 && (
+          <div className="px-2 py-1.5 text-[11px] border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+            Select an <strong>Original / Floor Audio Track</strong> above to enable the{' '}
+            <strong>Hear original</strong> button in Booth Trainer.
+          </div>
+        )}
       </section>
 
       {/* Opt-in Community Library */}
