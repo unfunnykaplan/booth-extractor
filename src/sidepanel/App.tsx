@@ -195,6 +195,13 @@ export function App() {
   const [communityCategory, setCommunityCategory] = useState<'speech' | 'qa'>('speech');
   const [contributorName, setContributorName] = useState('');
   const [isPublishingCommunity, setIsPublishingCommunity] = useState(false);
+  const [communityProgress, setCommunityProgress] = useState<{
+    label: string;
+    completed: number;
+    total: number;
+    bytes: number;
+  } | null>(null);
+  const communityAbortRef = useRef<AbortController | null>(null);
   const [bugOpen, setBugOpen] = useState(false);
   const [bugText, setBugText] = useState('');
   const [bugEmail, setBugEmail] = useState('');
@@ -653,19 +660,116 @@ export function App() {
     };
   };
 
+  const fetchTrackBlobForR2 = async (
+    track: DetectedTrack,
+    label: string,
+    signal: AbortSignal
+  ): Promise<{ blob: Blob; ext: string; contentType: string } | null> => {
+    if (track.format === 'm3u8') {
+      const result = await downloadHlsAudioPlaylist(
+        track.url,
+        (prog) =>
+          setCommunityProgress({
+            label,
+            completed: prog.completed,
+            total: prog.total,
+            bytes: prog.bytes,
+          }),
+        signal,
+        95 * 1024 * 1024
+      );
+      return {
+        blob: result.blob,
+        ext: result.extension,
+        contentType: result.mimeType,
+      };
+    }
+
+    setCommunityProgress({ label, completed: 0, total: 1, bytes: 0 });
+    const res = await fetch(track.url, { credentials: 'include', signal }).catch(() =>
+      fetch(track.url, { credentials: 'omit', signal })
+    );
+    if (!res.ok) throw new Error(`Could not download ${label} (HTTP ${res.status})`);
+    const blob = await res.blob();
+    if (blob.size > 95 * 1024 * 1024) {
+      throw new Error(`${label} exceeds 95 MB upload limit.`);
+    }
+    setCommunityProgress({ label, completed: 1, total: 1, bytes: blob.size });
+    const ext = track.format !== 'unknown' ? track.format : 'm4a';
+    return {
+      blob,
+      ext,
+      contentType: blob.type || 'audio/mp4',
+    };
+  };
+
+  const handleCancelCommunityPublish = () => {
+    communityAbortRef.current?.abort();
+  };
+
   const handlePublishToCommunity = async () => {
     if (!hasAnySelection) return;
+    const controller = new AbortController();
+    communityAbortRef.current = controller;
     setIsPublishingCommunity(true);
-    setStatus({ tone: 'info', text: 'Publishing to Community Library…' });
+    setCommunityProgress(null);
+    setStatus({ tone: 'info', text: 'Preparing subtitles & permanent audio for Community Library…' });
+
     try {
       const payload = await buildPayload();
       const trimmedContributor = contributorName.trim();
       if (trimmedContributor) {
         chrome.storage.local.set({ boothContributorName: trimmedContributor }).catch(() => {});
       }
+
+      // Download & mux audio tracks so they are stored permanently in Cloudflare R2 (never expire!)
+      let primaryAudioBlob: { blob: Blob; ext: string; contentType: string } | null = null;
+      let secondaryAudioBlob: { blob: Blob; ext: string; contentType: string } | null = null;
+      let fallbackWarning = '';
+
+      const primaryTrack = selectedInterpAudio || selectedOriginalMedia;
+      const secondaryTrack =
+        selectedInterpAudio &&
+        selectedOriginalMedia &&
+        selectedOriginalMedia.url !== selectedInterpAudio.url
+          ? selectedOriginalMedia
+          : null;
+
+      if (primaryTrack && !primaryTrack.isHlsMaster) {
+        setStatus({ tone: 'info', text: 'Downloading Interpretation Audio for permanent R2 storage…' });
+        try {
+          primaryAudioBlob = await fetchTrackBlobForR2(
+            primaryTrack,
+            'Interpretation Audio',
+            controller.signal
+          );
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          fallbackWarning = err instanceof Error ? err.message : 'Audio download skipped';
+        }
+      }
+
+      if (secondaryTrack && !secondaryTrack.isHlsMaster) {
+        setStatus({ tone: 'info', text: 'Downloading Original Audio for permanent R2 storage…' });
+        try {
+          secondaryAudioBlob = await fetchTrackBlobForR2(
+            secondaryTrack,
+            'Original Audio',
+            controller.signal
+          );
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          // Non-fatal: keep stream URL fallback for secondary audio
+        }
+      }
+
+      setCommunityProgress(null);
+      setStatus({ tone: 'info', text: 'Registering entry & requesting permanent R2 upload slots…' });
+
       const res = await fetch('https://www.yourinterpreter.eu/api/booth-pl-match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           action: 'community-submit',
           title: payload.title,
@@ -677,30 +781,94 @@ export function App() {
           source: payload.source,
           originalSrt: payload.originalSrt,
           interpretationSrt: payload.interpretationSrt,
-          audioUrl: payload.interpretationAudioUrl || payload.originalMediaUrl || null,
-          secondaryAudioUrl:
-            payload.interpretationAudioUrl &&
-            payload.originalMediaUrl &&
-            payload.originalMediaUrl !== payload.interpretationAudioUrl
+          audioUrl: primaryAudioBlob ? null : (payload.interpretationAudioUrl || payload.originalMediaUrl || null),
+          secondaryAudioUrl: secondaryAudioBlob
+            ? null
+            : payload.interpretationAudioUrl &&
+                payload.originalMediaUrl &&
+                payload.originalMediaUrl !== payload.interpretationAudioUrl
               ? payload.originalMediaUrl
               : null,
+          ...(primaryAudioBlob
+            ? {
+                uploadAudio: {
+                  ext: primaryAudioBlob.ext,
+                  contentType: primaryAudioBlob.contentType,
+                  sizeBytes: primaryAudioBlob.blob.size,
+                },
+              }
+            : {}),
+          ...(secondaryAudioBlob
+            ? {
+                uploadSecondaryAudio: {
+                  ext: secondaryAudioBlob.ext,
+                  contentType: secondaryAudioBlob.contentType,
+                  sizeBytes: secondaryAudioBlob.blob.size,
+                },
+              }
+            : {}),
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        uploadUrls?: { audio?: string; secondaryAudio?: string };
+      };
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
+
+      if (primaryAudioBlob && data.uploadUrls?.audio) {
+        setStatus({
+          tone: 'info',
+          text: `Uploading Interpretation Audio (${formatBytes(primaryAudioBlob.blob.size)}) to R2…`,
+        });
+        const put1 = await fetch(data.uploadUrls.audio, {
+          method: 'PUT',
+          body: primaryAudioBlob.blob,
+          signal: controller.signal,
+        });
+        if (!put1.ok) throw new Error(`R2 audio upload failed (HTTP ${put1.status})`);
+      }
+
+      if (secondaryAudioBlob && data.uploadUrls?.secondaryAudio) {
+        setStatus({
+          tone: 'info',
+          text: `Uploading Original Audio (${formatBytes(secondaryAudioBlob.blob.size)}) to R2…`,
+        });
+        const put2 = await fetch(data.uploadUrls.secondaryAudio, {
+          method: 'PUT',
+          body: secondaryAudioBlob.blob,
+          signal: controller.signal,
+        });
+        if (!put2.ok) throw new Error(`R2 original audio upload failed (HTTP ${put2.status})`);
+      }
+
+      const storedCount = (primaryAudioBlob ? 1 : 0) + (secondaryAudioBlob ? 1 : 0);
       setStatus({
         tone: 'success',
-        text: 'Published to Community Library (User-added)! Now live on yourinterpreter.eu/booth-dev.',
+        text:
+          storedCount === 2
+            ? 'Published to Community Library (User-added) with BOTH audio tracks stored permanently in R2!'
+            : storedCount === 1
+              ? 'Published to Community Library (User-added) with audio stored permanently in R2!'
+              : fallbackWarning
+                ? `Published with stream URL (${fallbackWarning}).`
+                : 'Published to Community Library (User-added)! Now live on yourinterpreter.eu/booth-dev.',
       });
     } catch (err) {
-      setStatus({
-        tone: 'error',
-        text: err instanceof Error ? `Publish failed: ${err.message}` : 'Failed to publish to Community Library.',
-      });
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setStatus({ tone: 'info', text: 'Community publish cancelled.' });
+      } else {
+        setStatus({
+          tone: 'error',
+          text: err instanceof Error ? `Publish failed: ${err.message}` : 'Failed to publish to Community Library.',
+        });
+      }
     } finally {
       setIsPublishingCommunity(false);
+      setCommunityProgress(null);
+      communityAbortRef.current = null;
     }
   };
 
@@ -1172,14 +1340,44 @@ export function App() {
               className="w-full px-2 py-1 text-xs panel-select"
             />
 
-            <button
-              type="button"
-              onClick={() => void handlePublishToCommunity()}
-              disabled={!hasAnySelection || isWorking || isPublishingCommunity}
-              className="w-full py-1.5 px-2.5 text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {isPublishingCommunity ? 'Publishing…' : 'Publish directly to Community Library'}
-            </button>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handlePublishToCommunity()}
+                disabled={!hasAnySelection || isWorking || isPublishingCommunity}
+                className="flex-1 py-1.5 px-2.5 text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {isPublishingCommunity
+                  ? 'Uploading to R2…'
+                  : 'Publish to Community Library (permanent R2)'}
+              </button>
+              {isPublishingCommunity && (
+                <button
+                  type="button"
+                  onClick={handleCancelCommunityPublish}
+                  className="px-2 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 panel-card cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+
+            {isPublishingCommunity && communityProgress && (
+              <div className="flex flex-col gap-1">
+                <div className="flex justify-between text-[11px] text-muted">
+                  <span>
+                    {communityProgress.label}: {communityProgress.completed} /{' '}
+                    {communityProgress.total || '?'}
+                  </span>
+                  <span>{formatBytes(communityProgress.bytes)}</span>
+                </div>
+                <progress
+                  className="w-full h-1.5"
+                  value={communityProgress.completed}
+                  max={communityProgress.total || 1}
+                />
+              </div>
+            )}
           </div>
         )}
       </section>

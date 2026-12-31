@@ -241,12 +241,14 @@ export interface HlsDownloadResult {
 }
 
 /**
- * Fetches segments sequentially for a non-DRM HLS audio playlist and concatenates them into a Blob.
+ * Fetches segments concurrently (6 workers, preserving order) for a non-DRM HLS audio playlist
+ * and concatenates them into a single Blob.
  */
 export async function downloadHlsAudioPlaylist(
   playlistUrl: string,
   onProgress?: (progress: HlsDownloadProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxBytes = 95 * 1024 * 1024
 ): Promise<HlsDownloadResult> {
   const res = await fetchWithCredentialsFallback(playlistUrl, signal);
   if (!res.ok) {
@@ -275,31 +277,53 @@ export async function downloadHlsAudioPlaylist(
     throw new Error('No audio segments found in HLS playlist. Use URL mode instead.');
   }
 
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
-  let totalBytes = 0;
   const total = urlsToFetch.length;
+  const chunks = new Array<Uint8Array<ArrayBuffer>>(total);
+  let totalBytes = 0;
+  let completed = 0;
+  let nextIdx = 0;
+  let firstError: unknown = null;
 
-  for (let i = 0; i < total; i++) {
-    if (signal?.aborted) {
-      throw new DOMException('Download cancelled', 'AbortError');
+  const workerCount = Math.min(6, total);
+  const worker = async () => {
+    while (true) {
+      if (firstError) return;
+      if (signal?.aborted) {
+        firstError = new DOMException('Download cancelled', 'AbortError');
+        return;
+      }
+      const i = nextIdx++;
+      if (i >= total) return;
+
+      try {
+        const segRes = await fetchWithCredentialsFallback(urlsToFetch[i], signal);
+        if (!segRes.ok) {
+          throw new Error(`Segment ${i + 1}/${total} failed (HTTP ${segRes.status}).`);
+        }
+        const buf = await segRes.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        chunks[i] = bytes;
+        totalBytes += bytes.byteLength;
+        completed++;
+
+        if (totalBytes > maxBytes) {
+          throw new Error(`Audio exceeds ${Math.round(maxBytes / (1024 * 1024))} MB upload limit.`);
+        }
+
+        onProgress?.({
+          completed,
+          total,
+          bytes: totalBytes,
+        });
+      } catch (err) {
+        if (!firstError) firstError = err;
+        return;
+      }
     }
+  };
 
-    const segRes = await fetchWithCredentialsFallback(urlsToFetch[i], signal);
-    if (!segRes.ok) {
-      throw new Error(`Segment ${i + 1}/${total} failed (HTTP ${segRes.status}). Fall back to URL mode.`);
-    }
-
-    const buf = await segRes.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    chunks.push(bytes);
-    totalBytes += bytes.byteLength;
-
-    onProgress?.({
-      completed: i + 1,
-      total,
-      bytes: totalBytes,
-    });
-  }
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  if (firstError) throw firstError;
 
   return {
     blob: new Blob(chunks, { type: info.mimeType }),
