@@ -59,6 +59,9 @@ export interface BoothPayload {
   originalMediaUrl: string | null;
   sourceLang?: string;
   targetLang?: string;
+  shareToCommunity?: boolean;
+  contributor?: string;
+  category?: 'speech' | 'qa';
 }
 
 export type RuntimeMessage =

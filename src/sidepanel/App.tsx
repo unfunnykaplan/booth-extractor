@@ -191,6 +191,10 @@ export function App() {
   const muxAbortRef = useRef<AbortController | null>(null);
 
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [shareToCommunity, setShareToCommunity] = useState(false);
+  const [communityCategory, setCommunityCategory] = useState<'speech' | 'qa'>('speech');
+  const [contributorName, setContributorName] = useState('');
+  const [isPublishingCommunity, setIsPublishingCommunity] = useState(false);
   const [bugOpen, setBugOpen] = useState(false);
   const [bugText, setBugText] = useState('');
   const [bugEmail, setBugEmail] = useState('');
@@ -435,6 +439,18 @@ export function App() {
     }
   }, []);
 
+  // Load remembered contributor handle (optional)
+  useEffect(() => {
+    chrome.storage.local
+      .get('boothContributorName')
+      .then((res) => {
+        if (typeof res.boothContributorName === 'string') {
+          setContributorName(res.boothContributorName);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   // Initial scan + react to tab switches & live webRequest captures
   useEffect(() => {
     scanActiveTab(true);
@@ -600,7 +616,64 @@ export function App() {
       originalMediaUrl: selectedOriginalMedia ? selectedOriginalMedia.url : null,
       ...(sourceLang ? { sourceLang } : {}),
       ...(targetLang ? { targetLang } : {}),
+      ...(shareToCommunity
+        ? {
+            shareToCommunity: true,
+            category: communityCategory,
+            ...(contributorName.trim() ? { contributor: contributorName.trim() } : {}),
+          }
+        : {}),
     };
+  };
+
+  const handlePublishToCommunity = async () => {
+    if (!hasAnySelection) return;
+    setIsPublishingCommunity(true);
+    setStatus({ tone: 'info', text: 'Publishing to Community Library…' });
+    try {
+      const payload = await buildPayload();
+      const trimmedContributor = contributorName.trim();
+      if (trimmedContributor) {
+        chrome.storage.local.set({ boothContributorName: trimmedContributor }).catch(() => {});
+      }
+      const res = await fetch('https://www.yourinterpreter.eu/api/booth-community', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: payload.title,
+          sourceLang: payload.sourceLang || 'EN',
+          targetLang: payload.targetLang || 'UK',
+          category: communityCategory,
+          contributor: trimmedContributor || undefined,
+          pageUrl: payload.pageUrl,
+          source: payload.source,
+          originalSrt: payload.originalSrt,
+          interpretationSrt: payload.interpretationSrt,
+          audioUrl: payload.interpretationAudioUrl || payload.originalMediaUrl || null,
+          secondaryAudioUrl:
+            payload.interpretationAudioUrl &&
+            payload.originalMediaUrl &&
+            payload.originalMediaUrl !== payload.interpretationAudioUrl
+              ? payload.originalMediaUrl
+              : null,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setStatus({
+        tone: 'success',
+        text: 'Published to Community Library (User-added)! Now live on yourinterpreter.eu/booth-dev.',
+      });
+    } catch (err) {
+      setStatus({
+        tone: 'error',
+        text: err instanceof Error ? `Publish failed: ${err.message}` : 'Failed to publish to Community Library.',
+      });
+    } finally {
+      setIsPublishingCommunity(false);
+    }
   };
 
   const hasAnySelection = Boolean(
@@ -1009,6 +1082,71 @@ export function App() {
           onChange={setOriginalMediaUrl}
           emptyOptionLabel="(None — optional)"
         />
+      </section>
+
+      {/* Opt-in Community Library */}
+      <section className="panel-card p-2.5 flex flex-col gap-2" aria-label="Community Library sharing">
+        <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={shareToCommunity}
+            onChange={(e) => setShareToCommunity(e.target.checked)}
+            className="mt-0.5 shrink-0"
+          />
+          <span className="flex flex-col gap-0.5">
+            <span className="font-medium">Share to Community Library (opt-in)</span>
+            <span className="text-[11px] text-muted">
+              Appears right away in Booth Trainer with a <strong>User-added</strong> badge.
+            </span>
+          </span>
+        </label>
+
+        {shareToCommunity && (
+          <div className="flex flex-col gap-2 pt-2 border-t border-slate-500/20">
+            <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Material format">
+              <button
+                type="button"
+                onClick={() => setCommunityCategory('speech')}
+                className={`py-1 px-2 text-[11px] font-medium cursor-pointer border ${
+                  communityCategory === 'speech'
+                    ? 'bg-teal-700 text-white border-teal-700'
+                    : 'panel-subtle'
+                }`}
+              >
+                Speech
+              </button>
+              <button
+                type="button"
+                onClick={() => setCommunityCategory('qa')}
+                className={`py-1 px-2 text-[11px] font-medium cursor-pointer border ${
+                  communityCategory === 'qa'
+                    ? 'bg-teal-700 text-white border-teal-700'
+                    : 'panel-subtle'
+                }`}
+              >
+                Press Q&amp;A
+              </button>
+            </div>
+
+            <input
+              type="text"
+              value={contributorName}
+              onChange={(e) => setContributorName(e.target.value)}
+              maxLength={60}
+              placeholder="Your name or handle (optional)"
+              className="w-full px-2 py-1 text-xs panel-select"
+            />
+
+            <button
+              type="button"
+              onClick={() => void handlePublishToCommunity()}
+              disabled={!hasAnySelection || isWorking || isPublishingCommunity}
+              className="w-full py-1.5 px-2.5 text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {isPublishingCommunity ? 'Publishing…' : 'Publish directly to Community Library'}
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Action Buttons */}
