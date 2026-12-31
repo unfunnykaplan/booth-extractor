@@ -584,7 +584,7 @@ export function App() {
       match = candidates.find(
         (t) =>
           (t.language || '').toLowerCase() === srcLang ||
-          extractLanguageCode(t.url, t.label).toLowerCase() === srcLang
+          (extractLanguageCode(t.url, t.label) || '').toLowerCase() === srcLang
       );
     }
     if (!match) {
