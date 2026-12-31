@@ -325,9 +325,88 @@ export async function downloadHlsAudioPlaylist(
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   if (firstError) throw firstError;
 
+  // Detect MPEG-TS (0x47 sync byte) and demux raw ADTS AAC so <audio> plays natively in all browsers
+  const firstChunk = chunks[0];
+  if (firstChunk && firstChunk.length >= 188 && firstChunk[0] === 0x47) {
+    const aacBytes = demuxMpegTsChunksToAac(chunks);
+    if (aacBytes.length > 16 && aacBytes[0] === 0xff && (aacBytes[1] & 0xf0) === 0xf0) {
+      return {
+        blob: new Blob([aacBytes], { type: 'audio/aac' }),
+        extension: 'aac',
+        mimeType: 'audio/aac',
+      };
+    }
+  }
+
   return {
     blob: new Blob(chunks, { type: info.mimeType }),
     extension: info.fileExtension,
     mimeType: info.mimeType,
   };
+}
+
+/**
+ * Demuxes elementary audio stream (ADTS AAC / MP3) from MPEG-TS 188-byte packets.
+ */
+function demuxMpegTsChunksToAac(chunks: Uint8Array<ArrayBuffer>[]): Uint8Array<ArrayBuffer> {
+  const out: Uint8Array[] = [];
+  let totalOut = 0;
+  let audioPid = -1;
+
+  for (const buf of chunks) {
+    let offset = 0;
+    while (offset + 188 <= buf.length) {
+      if (buf[offset] !== 0x47) {
+        offset++;
+        continue;
+      }
+      const pusi = (buf[offset + 1] & 0x40) !== 0;
+      const pid = ((buf[offset + 1] & 0x1f) << 8) | buf[offset + 2];
+      const afc = (buf[offset + 3] >> 4) & 0x03;
+      const hasPayload = (afc & 0x01) !== 0;
+
+      if (hasPayload && pid !== 0 && pid !== 0x1fff) {
+        let pos = offset + 4;
+        if ((afc & 0x02) !== 0) {
+          pos += 1 + buf[pos];
+        }
+        const pktEnd = offset + 188;
+        if (pos < pktEnd) {
+          if (pusi) {
+            if (
+              pos + 9 <= pktEnd &&
+              buf[pos] === 0x00 &&
+              buf[pos + 1] === 0x00 &&
+              buf[pos + 2] === 0x01
+            ) {
+              const streamId = buf[pos + 3];
+              if (streamId >= 0xc0 && streamId <= 0xdf) {
+                audioPid = pid;
+                const pesHeaderLen = buf[pos + 8];
+                pos += 9 + pesHeaderLen;
+                if (pos < pktEnd) {
+                  const slice = buf.subarray(pos, pktEnd);
+                  out.push(slice);
+                  totalOut += slice.byteLength;
+                }
+              }
+            }
+          } else if (pid === audioPid) {
+            const slice = buf.subarray(pos, pktEnd);
+            out.push(slice);
+            totalOut += slice.byteLength;
+          }
+        }
+      }
+      offset += 188;
+    }
+  }
+
+  const merged = new Uint8Array(new ArrayBuffer(totalOut));
+  let cursor = 0;
+  for (const s of out) {
+    merged.set(s, cursor);
+    cursor += s.byteLength;
+  }
+  return merged;
 }
