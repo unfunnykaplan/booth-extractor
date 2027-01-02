@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Booth Extractor — yourinterpreter.eu",
-  "version": "1.0.0",
-  "description": "Extract original subtitles, interpretation subtitles, and audio streams from UN Web TV and video pages directly to yourinterpreter.eu/booth.",
+  "version": "1.2.0",
+  "description": "Extract original subtitles, interpretation subtitles, AI transcription, and multi-language audio from EU institutions, UN Web TV, and video pages directly to yourinterpreter.eu/booth.",
   "permissions": [
     "activeTab",
     "scripting",

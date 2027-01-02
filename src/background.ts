@@ -1,9 +1,15 @@
-import { buildDetectedTrack, normalizeTrackUrl, urlPathnameKey } from './utils/trackClassifier';
+import {
+  buildDetectedTrack,
+  formatLanguageLabel,
+  normalizeTrackUrl,
+  urlPathnameKey,
+} from './utils/trackClassifier';
 import {
   isHlsMasterPlaylist,
   parseHlsMasterPlaylist,
   parseHlsMediaPlaylist,
 } from './utils/hlsParser';
+import { isDashManifest, parseDashManifest } from './utils/dashParser';
 import { probeSubtitleTrack } from './utils/subtitleProbe';
 import type {
   BoothPayload,
@@ -97,18 +103,22 @@ async function mergeTracksForTab(tabId: number, incoming: DetectedTrack[]): Prom
         const nextSource =
           track.source === 'hls-master' || existing.source === 'hls-master'
             ? 'hls-master'
-            : existing.source;
+            : track.source === 'dash-manifest' || existing.source === 'dash-manifest'
+              ? 'dash-manifest'
+              : existing.source;
         const nextIsMaster = Boolean(track.isHlsMaster || existing.isHlsMaster);
+        const nextIsDash = Boolean(track.isDashManifest || existing.isDashManifest);
+        const nextDashSegs = track.dashSegmentUrls || existing.dashSegmentUrls;
 
-        // Never overwrite a probed preview or HLS-master label with a raw dom/webRequest filename
+        // Never overwrite a probed preview or HLS/DASH-expanded label with a raw dom/webRequest filename
         let nextLabel = existing.label;
         if (track.preview) {
           nextLabel = track.label;
         } else if (existing.preview) {
           nextLabel = existing.label;
-        } else if (track.source === 'hls-master') {
+        } else if (track.source === 'hls-master' || track.source === 'dash-manifest') {
           nextLabel = track.label;
-        } else if (existing.source === 'hls-master') {
+        } else if (existing.source === 'hls-master' || existing.source === 'dash-manifest') {
           nextLabel = existing.label;
         } else if (track.language && !existing.language) {
           nextLabel = track.label;
@@ -122,7 +132,9 @@ async function mergeTracksForTab(tabId: number, incoming: DetectedTrack[]): Prom
           nextPreviewFull !== existing.previewFull ||
           nextLabel !== existing.label ||
           nextSource !== existing.source ||
-          nextIsMaster !== Boolean(existing.isHlsMaster);
+          nextIsMaster !== Boolean(existing.isHlsMaster) ||
+          nextIsDash !== Boolean(existing.isDashManifest) ||
+          Boolean(track.dashSegmentUrls && !existing.dashSegmentUrls);
 
         if (didChange) {
           byId.set(existing.id, {
@@ -133,6 +145,8 @@ async function mergeTracksForTab(tabId: number, incoming: DetectedTrack[]): Prom
             label: nextLabel,
             source: nextSource,
             isHlsMaster: nextIsMaster,
+            isDashManifest: nextIsDash,
+            dashSegmentUrls: nextDashSegs,
             parentUrl: track.parentUrl || existing.parentUrl,
           });
           changed = true;
@@ -229,6 +243,176 @@ async function inspectHlsMasterAndMerge(tabId: number, playlistUrl: string): Pro
   }
 }
 
+async function inspectDashAndMerge(tabId: number, manifestUrl: string): Promise<void> {
+  const inspectedKey = `inspectedMpd:${tabId}`;
+  const normalized = normalizeTrackUrl(manifestUrl);
+  const stored = await chrome.storage.session.get(inspectedKey);
+  const inspectedList: string[] = Array.isArray(stored[inspectedKey]) ? stored[inspectedKey] : [];
+  if (inspectedList.includes(normalized)) return;
+
+  await chrome.storage.session.set({
+    [inspectedKey]: [...inspectedList.slice(-40), normalized],
+  });
+
+  try {
+    const text = await fetchPlaylistText(normalized);
+    if (!text || !isDashManifest(text)) return;
+
+    const childTracks = parseDashManifest(text, normalized);
+    const manifestMarker = buildDetectedTrack(normalized, 'webRequest', {
+      kind: 'audio',
+      format: 'mpd',
+      label: 'DASH Manifest (contains multiple languages)',
+      isDashManifest: true,
+    });
+    const toMerge = manifestMarker ? [manifestMarker, ...childTracks] : childTracks;
+    if (toMerge.length > 0) {
+      await mergeTracksForTab(tabId, toMerge);
+    }
+  } catch {
+    // Ignore CORS/network errors during opportunistic DASH inspection
+  }
+}
+
+const EC_PARROTFISH_API = 'https://8hwk2cyeyb.execute-api.eu-west-1.amazonaws.com/parrotfish-prod/media';
+
+function extractEcReference(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.includes('audiovisual.ec.europa.eu')) {
+      const m = parsed.pathname.match(/\/([IMA]-\d{4,8})(?:\/|$)/i);
+      if (m) return m[1].toUpperCase();
+    }
+    if (parsed.hostname.includes('execute-api') && parsed.pathname.includes('parrotfish')) {
+      const ref = parsed.searchParams.get('reference');
+      if (ref && /^[IMA]-\d{4,8}$/i.test(ref)) return ref.toUpperCase();
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+async function inspectEcAudiovisualAndMerge(tabId: number, reference: string): Promise<void> {
+  const inspectedKey = `inspectedEc:${tabId}`;
+  const stored = await chrome.storage.session.get(inspectedKey);
+  const inspectedList: string[] = Array.isArray(stored[inspectedKey]) ? stored[inspectedKey] : [];
+  if (inspectedList.includes(reference)) return;
+
+  try {
+    const apiUrl = `${EC_PARROTFISH_API}?reference=${encodeURIComponent(reference)}`;
+    let rawJson: string | null = null;
+
+    // 1. Try direct fetch from service worker
+    try {
+      const res = await fetch(apiUrl, { credentials: 'omit' });
+      if (res.ok) rawJson = await res.text();
+    } catch {
+      // Fall through to page-context fetch (matches Access-Control-Allow-Origin: audiovisual.ec.europa.eu)
+    }
+
+    // 2. Fallback: fetch inside the audiovisual.ec.europa.eu page context
+    if (!rawJson) {
+      try {
+        const resp = (await chrome.tabs.sendMessage(
+          tabId,
+          { type: 'FETCH_SUBTITLE_SAMPLE', url: apiUrl },
+          { frameId: 0 }
+        )) as { ok?: boolean; text?: string } | undefined;
+        if (resp?.ok && resp.text) rawJson = resp.text;
+      } catch {
+        // Content script might not be injected yet; inject and retry once
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [0] },
+            files: ['content.js'],
+          });
+          const resp = (await chrome.tabs.sendMessage(
+            tabId,
+            { type: 'FETCH_SUBTITLE_SAMPLE', url: apiUrl },
+            { frameId: 0 }
+          )) as { ok?: boolean; text?: string } | undefined;
+          if (resp?.ok && resp.text) rawJson = resp.text;
+        } catch {
+          // Give up for now; don't cache as inspected so Rescan can retry
+        }
+      }
+    }
+
+    if (!rawJson) return;
+
+    const data = JSON.parse(rawJson) as {
+      subtitles?: Array<{
+        language?: string;
+        vtt?: string;
+        srt?: string;
+        workflow?: string;
+        stashed?: boolean;
+      }>;
+      hls?: Array<{
+        audios?: Array<{
+          url?: string;
+          language?: string;
+          stashed?: boolean;
+        }>;
+      }>;
+    };
+
+    const incoming: DetectedTrack[] = [];
+
+    if (Array.isArray(data.subtitles)) {
+      for (const sub of data.subtitles) {
+        if (!sub || sub.stashed) continue;
+        const subUrl = sub.vtt || sub.srt;
+        if (!subUrl) continue;
+        const rawLang = (sub.language || '').toLowerCase().trim();
+        const langCode = rawLang === 'int' ? 'floor' : rawLang || undefined;
+        const langLabel = formatLanguageLabel(langCode) || sub.language || 'Subtitles';
+        const autoTag = sub.workflow && /auto|ai|asr/i.test(sub.workflow) ? ' [auto]' : '';
+        const track = buildDetectedTrack(subUrl, 'hls-master', {
+          kind: 'subtitle',
+          format: sub.vtt ? 'vtt' : 'srt',
+          language: langCode,
+          label: `EC Subtitles: ${langLabel}${autoTag}`,
+        });
+        if (track) {
+          const probed = await probeSubtitleTrack(track);
+          incoming.push(probed);
+        }
+      }
+    }
+
+    if (Array.isArray(data.hls)) {
+      for (const entry of data.hls) {
+        if (!entry || !Array.isArray(entry.audios)) continue;
+        for (const aud of entry.audios) {
+          if (!aud || aud.stashed || !aud.url) continue;
+          const rawLang = (aud.language || '').toLowerCase().trim();
+          const isOrig = rawLang === 'int' || rawLang === 'qaa' || rawLang === 'vo' || rawLang === 'or';
+          const langCode = isOrig ? 'floor' : rawLang || undefined;
+          const langLabel = formatLanguageLabel(langCode) || aud.language || 'Audio';
+          const track = buildDetectedTrack(aud.url, 'hls-master', {
+            kind: 'audio',
+            format: 'm4a',
+            language: langCode,
+            label: `EC Audio: ${langLabel}${isOrig ? ' [original]' : ''}`,
+          });
+          if (track) incoming.push(track);
+        }
+      }
+    }
+
+    if (incoming.length > 0) {
+      await mergeTracksForTab(tabId, incoming);
+      await chrome.storage.session.set({
+        [inspectedKey]: [...inspectedList.slice(-20), reference],
+      });
+    }
+  } catch {
+    // Ignore network errors; don't cache as inspected so Rescan retries
+  }
+}
+
 async function handleCapturedRequest(
   tabId: number,
   url: string,
@@ -244,6 +428,11 @@ async function handleCapturedRequest(
     return;
   }
 
+  const ecRef = extractEcReference(url);
+  if (shouldInspect && ecRef) {
+    await inspectEcAudiovisualAndMerge(tabId, ecRef);
+  }
+
   const track = buildDetectedTrack(url, 'webRequest', { contentType });
   if (!track) return;
 
@@ -251,6 +440,8 @@ async function handleCapturedRequest(
 
   if (shouldInspect && track.format === 'm3u8') {
     await inspectHlsMasterAndMerge(tabId, track.url);
+  } else if (shouldInspect && track.format === 'mpd') {
+    await inspectDashAndMerge(tabId, track.url);
   } else if (shouldInspect && track.kind === 'subtitle') {
     const probed = await probeSubtitleTrack(track);
     if (probed.preview || probed.language || probed.kind !== track.kind) {
@@ -353,7 +544,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     const nextBase = nextUrl.split('#')[0];
     if (prevBase && prevBase !== nextBase) {
       await clearTracksForTab(tabId, nextUrl);
-      await chrome.storage.session.remove(`inspectedM3u8:${tabId}`);
+      await chrome.storage.session.remove([
+        `inspectedM3u8:${tabId}`,
+        `inspectedMpd:${tabId}`,
+        `inspectedEc:${tabId}`,
+      ]);
     } else if (!state.pageUrl) {
       await enqueueTabWrite(tabId, async () => {
         const current = await getTabState(tabId);
@@ -367,7 +562,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.session
-    .remove([tabStorageKey(tabId), `inspectedM3u8:${tabId}`])
+    .remove([
+      tabStorageKey(tabId),
+      `inspectedM3u8:${tabId}`,
+      `inspectedMpd:${tabId}`,
+      `inspectedEc:${tabId}`,
+    ])
     .catch(() => {});
 });
 
@@ -376,6 +576,15 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
 
   if (message.type === 'GET_TAB_TRACKS') {
     (async () => {
+      try {
+        const tab = await chrome.tabs.get(message.tabId);
+        const ecRef = tab.url ? extractEcReference(tab.url) : null;
+        if (ecRef) {
+          await inspectEcAudiovisualAndMerge(message.tabId, ecRef);
+        }
+      } catch {
+        // Ignore if tab lookup fails
+      }
       const state = await getTabState(message.tabId);
       sendResponse({ ok: true, tracks: state.tracks });
     })().catch((err) => sendResponse({ ok: false, error: String(err), tracks: [] }));
@@ -385,7 +594,11 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
   if (message.type === 'CLEAR_TAB_TRACKS') {
     (async () => {
       await clearTracksForTab(message.tabId);
-      await chrome.storage.session.remove(`inspectedM3u8:${message.tabId}`);
+      await chrome.storage.session.remove([
+        `inspectedM3u8:${message.tabId}`,
+        `inspectedMpd:${message.tabId}`,
+        `inspectedEc:${message.tabId}`,
+      ]);
       sendResponse({ ok: true });
     })().catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
@@ -397,10 +610,14 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResp
       const m3u8ToInspect = message.tracks.filter(
         (t) => t.format === 'm3u8' && t.source !== 'hls-master'
       );
-      if (m3u8ToInspect.length > 0) {
-        await Promise.all(
-          m3u8ToInspect.map((t) => inspectHlsMasterAndMerge(message.tabId, t.url))
-        );
+      const mpdToInspect = message.tracks.filter(
+        (t) => t.format === 'mpd' && t.source !== 'dash-manifest'
+      );
+      if (m3u8ToInspect.length > 0 || mpdToInspect.length > 0) {
+        await Promise.all([
+          ...m3u8ToInspect.map((t) => inspectHlsMasterAndMerge(message.tabId, t.url)),
+          ...mpdToInspect.map((t) => inspectDashAndMerge(message.tabId, t.url)),
+        ]);
         const refreshed = await getTabState(message.tabId);
         tracks = refreshed.tracks;
       }

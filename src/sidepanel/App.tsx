@@ -8,6 +8,11 @@ import {
   type HlsDownloadProgress,
 } from '../utils/hlsParser';
 import {
+  downloadDashAudioTrack,
+  isDashManifest,
+  parseDashManifest,
+} from '../utils/dashParser';
+import {
   buildDetectedTrack,
   detectPageSource,
   extractFilename,
@@ -191,6 +196,7 @@ export function App() {
   const muxAbortRef = useRef<AbortController | null>(null);
 
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [autoTranscribeInterp, setAutoTranscribeInterp] = useState(false);
   const [shareToCommunity, setShareToCommunity] = useState(false);
   const [communityCategory, setCommunityCategory] = useState<'speech' | 'qa'>('speech');
   const [contributorName, setContributorName] = useState('');
@@ -216,28 +222,48 @@ export function App() {
     [tracks]
   );
 
-  // Audio tracks: prefer dedicated audio tracks; only include video streams if no HLS audio tracks exist
+  // Audio tracks: prefer dedicated audio tracks; hide raw master manifests once language tracks are expanded
   const audioTracks = useMemo(() => {
     const expandedParents = new Set(
       tracks
-        .filter((t) => t.source === 'hls-master' && t.kind === 'audio' && t.parentUrl)
+        .filter(
+          (t) =>
+            (t.source === 'hls-master' || t.source === 'dash-manifest') &&
+            t.kind === 'audio' &&
+            t.parentUrl
+        )
         .map((t) => t.parentUrl as string)
     );
-    const hasLabeledHlsAudio = tracks.some(
-      (t) => t.source === 'hls-master' && t.kind === 'audio'
+    const hasLabeledMultiAudio = tracks.some(
+      (t) => (t.source === 'hls-master' || t.source === 'dash-manifest') && t.kind === 'audio'
+    );
+
+    const hasDirectMultiAudio = tracks.some(
+      (t) =>
+        t.source === 'hls-master' &&
+        t.kind === 'audio' &&
+        (t.format === 'm4a' || t.format === 'mp3' || t.format === 'aac')
     );
 
     return tracks
       .filter((t) => {
         if (t.kind !== 'audio' && t.kind !== 'video') return false;
-        if (t.isHlsMaster && expandedParents.has(t.url)) return false;
+        if ((t.isHlsMaster || t.isDashManifest) && expandedParents.has(t.url)) return false;
         // Hide video-only HLS variants from the Interpretation Audio dropdown once language audio tracks exist
-        if (hasLabeledHlsAudio && t.kind === 'video' && t.format === 'm3u8') return false;
+        if (hasLabeledMultiAudio && t.kind === 'video' && t.format === 'm3u8') return false;
+        // When direct single-file audio tracks exist (e.g. EC Audiovisual), hide duplicate HLS/DASH audio streams
+        if (hasDirectMultiAudio && (t.format === 'm3u8' || t.format === 'mpd')) return false;
         return true;
       })
       .sort((a, b) => {
-        if (a.source === 'hls-master' && b.source !== 'hls-master') return -1;
-        if (b.source === 'hls-master' && a.source !== 'hls-master') return 1;
+        const aDirect = a.kind === 'audio' && a.format !== 'm3u8' && a.format !== 'mpd';
+        const bDirect = b.kind === 'audio' && b.format !== 'm3u8' && b.format !== 'mpd';
+        if (aDirect && !bDirect) return -1;
+        if (bDirect && !aDirect) return 1;
+        const aExpanded = a.source === 'hls-master' || a.source === 'dash-manifest';
+        const bExpanded = b.source === 'hls-master' || b.source === 'dash-manifest';
+        if (aExpanded && !bExpanded) return -1;
+        if (bExpanded && !aExpanded) return 1;
         if (a.kind === 'audio' && b.kind !== 'audio') return -1;
         if (b.kind === 'audio' && a.kind !== 'audio') return 1;
         return b.detectedAt - a.detectedAt;
@@ -381,23 +407,25 @@ export function App() {
         }
       }
 
-      // 3. Optionally expand any captured .m3u8 playlists into labeled language tracks
+      // 3. Optionally expand any captured .m3u8 (HLS) and .mpd (DASH) manifests into labeled language tracks
       if (expandHlsMasters) {
-        const m3u8Tracks = currentTracks.filter(
-          (t) => t.format === 'm3u8' && t.source !== 'hls-master'
+        const manifestsToExpand = currentTracks.filter(
+          (t) =>
+            (t.format === 'm3u8' && t.source !== 'hls-master') ||
+            (t.format === 'mpd' && t.source !== 'dash-manifest')
         );
         const expanded: DetectedTrack[] = [];
-        for (const m3u8 of m3u8Tracks) {
+        for (const mf of manifestsToExpand) {
           let text: string | null = null;
           try {
-            const res = await fetch(m3u8.url, { credentials: 'include' });
+            const res = await fetch(mf.url, { credentials: 'include' });
             if (res.ok) text = await res.text();
           } catch {
             // fallback
           }
           if (!text) {
             try {
-              const res = await fetch(m3u8.url, { credentials: 'omit' });
+              const res = await fetch(mf.url, { credentials: 'omit' });
               if (res.ok) text = await res.text();
             } catch {
               // fallback
@@ -409,7 +437,7 @@ export function App() {
                 tabId,
                 {
                   type: 'FETCH_SUBTITLE_SAMPLE',
-                  url: m3u8.url,
+                  url: mf.url,
                 },
                 { frameId: 0 }
               )) as { ok?: boolean; text?: string } | undefined;
@@ -418,8 +446,11 @@ export function App() {
               // skip
             }
           }
-          if (text && isHlsMasterPlaylist(text)) {
-            expanded.push(...parseHlsMasterPlaylist(text, m3u8.url));
+          if (!text) continue;
+          if (mf.format === 'm3u8' && isHlsMasterPlaylist(text)) {
+            expanded.push(...parseHlsMasterPlaylist(text, mf.url));
+          } else if (mf.format === 'mpd' && isDashManifest(text)) {
+            expanded.push(...parseDashManifest(text, mf.url));
           }
         }
         if (expanded.length > 0) {
@@ -614,6 +645,7 @@ export function App() {
   const buildPayload = async (): Promise<BoothPayload> => {
     let originalSrt = '';
     let interpretationSrt = '';
+    let aiSubtitles = false;
 
     if (selectedOriginalSub) {
       originalSrt = await fetchSubtitleAsSrt(selectedOriginalSub, activeTabId);
@@ -638,6 +670,38 @@ export function App() {
       ''
     ).toUpperCase() || undefined;
 
+    if (
+      !interpretationSrt &&
+      autoTranscribeInterp &&
+      selectedInterpAudio &&
+      selectedInterpAudio.format !== 'm3u8' &&
+      selectedInterpAudio.format !== 'mpd'
+    ) {
+      setStatus({
+        tone: 'info',
+        text: `Transcribing ${targetLang || 'interpretation'} audio with AI (Deepgram)… usually takes 10–20s.`,
+      });
+      const trRes = await fetch('https://www.yourinterpreter.eu/api/booth-pl-match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'transcribe-audio',
+          audioUrl: selectedInterpAudio.url,
+          language: targetLang,
+        }),
+      });
+      const trData = (await trRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        srt?: string;
+        error?: string;
+      };
+      if (!trRes.ok || !trData.ok || !trData.srt) {
+        throw new Error(trData.error || `AI transcription failed (HTTP ${trRes.status})`);
+      }
+      interpretationSrt = trData.srt;
+      aiSubtitles = true;
+    }
+
     return {
       version: 1,
       source: metadata.source,
@@ -646,6 +710,7 @@ export function App() {
       capturedAt: new Date().toISOString(),
       originalSrt,
       interpretationSrt,
+      ...(aiSubtitles ? { aiSubtitles: true } : {}),
       interpretationAudioUrl: selectedInterpAudio ? selectedInterpAudio.url : null,
       originalMediaUrl: selectedOriginalMedia ? selectedOriginalMedia.url : null,
       ...(sourceLang ? { sourceLang } : {}),
@@ -668,6 +733,26 @@ export function App() {
     if (track.format === 'm3u8') {
       const result = await downloadHlsAudioPlaylist(
         track.url,
+        (prog) =>
+          setCommunityProgress({
+            label,
+            completed: prog.completed,
+            total: prog.total,
+            bytes: prog.bytes,
+          }),
+        signal,
+        95 * 1024 * 1024
+      );
+      return {
+        blob: result.blob,
+        ext: result.extension,
+        contentType: result.mimeType,
+      };
+    }
+
+    if (track.format === 'mpd' && track.dashSegmentUrls && track.dashSegmentUrls.length > 0) {
+      const result = await downloadDashAudioTrack(
+        track.dashSegmentUrls,
         (prog) =>
           setCommunityProgress({
             label,
@@ -781,6 +866,7 @@ export function App() {
           source: payload.source,
           originalSrt: payload.originalSrt,
           interpretationSrt: payload.interpretationSrt,
+          ...(payload.aiSubtitles ? { aiSubtitles: true } : {}),
           audioUrl: primaryAudioBlob ? null : (payload.interpretationAudioUrl || payload.originalMediaUrl || null),
           secondaryAudioUrl: secondaryAudioBlob
             ? null
@@ -854,7 +940,7 @@ export function App() {
               ? 'Published to Community Library (User-added) with audio stored permanently in R2!'
               : fallbackWarning
                 ? `Published with stream URL (${fallbackWarning}).`
-                : 'Published to Community Library (User-added)! Now live on yourinterpreter.eu/booth-dev.',
+                : 'Published to Community Library (User-added)! Now live on yourinterpreter.eu/booth.',
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -983,8 +1069,8 @@ export function App() {
     const slug = sanitizeFilenamePart(metadata.title);
     const lang = selectedInterpAudio.language ? `-${selectedInterpAudio.language}` : '';
 
-    // Direct non-HLS audio/video download
-    if (selectedInterpAudio.format !== 'm3u8') {
+    // Direct non-HLS / non-DASH audio/video download
+    if (selectedInterpAudio.format !== 'm3u8' && !(selectedInterpAudio.format === 'mpd' && selectedInterpAudio.dashSegmentUrls?.length)) {
       try {
         const ext = selectedInterpAudio.format !== 'unknown' ? selectedInterpAudio.format : 'mp4';
         await chrome.downloads.download({
@@ -1005,19 +1091,29 @@ export function App() {
       return;
     }
 
-    // HLS .m3u8 segment mux download
+    // HLS .m3u8 or DASH .mpd segment mux download
     const controller = new AbortController();
     muxAbortRef.current = controller;
     setIsMuxing(true);
     setMuxProgress({ completed: 0, total: 0, bytes: 0 });
-    setStatus({ tone: 'info', text: 'Fetching HLS audio segments…' });
+    setStatus({
+      tone: 'info',
+      text: selectedInterpAudio.format === 'mpd' ? 'Fetching DASH audio segments…' : 'Fetching HLS audio segments…',
+    });
 
     try {
-      const result = await downloadHlsAudioPlaylist(
-        selectedInterpAudio.url,
-        (progress) => setMuxProgress(progress),
-        controller.signal
-      );
+      const result =
+        selectedInterpAudio.format === 'mpd' && selectedInterpAudio.dashSegmentUrls?.length
+          ? await downloadDashAudioTrack(
+              selectedInterpAudio.dashSegmentUrls,
+              (progress) => setMuxProgress(progress),
+              controller.signal
+            )
+          : await downloadHlsAudioPlaylist(
+              selectedInterpAudio.url,
+              (progress) => setMuxProgress(progress),
+              controller.signal
+            );
       const filename = `${slug}-interpretation${lang}.${result.extension}`;
       await triggerBlobDownload(result.blob, filename);
       setStatus({
@@ -1119,6 +1215,9 @@ export function App() {
 
   const hostLabel = useMemo(() => {
     if (metadata.source === 'un-web-tv') return 'UN Web TV';
+    if (metadata.source === 'eu-parliament') return 'EU Parliament';
+    if (metadata.source === 'eu-commission') return 'EC Audiovisual';
+    if (metadata.source === 'eu-council') return 'EU Council';
     try {
       return new URL(metadata.pageUrl).hostname;
     } catch {
@@ -1136,7 +1235,6 @@ export function App() {
               <span className="text-[11px] font-semibold uppercase tracking-wider px-1.5 py-0.5 panel-subtle">
                 {hostLabel}
               </span>
-              <span className="text-[11px] text-muted">Booth Extractor</span>
             </div>
             <h1 className="text-sm font-semibold mt-1 truncate" title={metadata.title}>
               {metadata.title}
@@ -1205,9 +1303,42 @@ export function App() {
           optional
           tracks={subtitleTracks}
           value={interpSubUrl}
-          onChange={setInterpSubUrl}
+          onChange={(val) => {
+            setInterpSubUrl(val);
+            if (val) setAutoTranscribeInterp(false);
+          }}
           emptyOptionLabel="(None — skip if unavailable)"
         />
+
+        {!selectedInterpSub && selectedInterpAudio && (
+          <div className="px-2.5 py-2 text-[11px] border border-violet-500/45 bg-violet-500/10 flex flex-col gap-1">
+            {selectedInterpAudio.format !== 'm3u8' && selectedInterpAudio.format !== 'mpd' ? (
+              <label className="flex items-start gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoTranscribeInterp}
+                  onChange={(e) => setAutoTranscribeInterp(e.target.checked)}
+                  className="mt-0.5 shrink-0"
+                />
+                <span className="flex flex-col gap-0.5">
+                  <span className="font-semibold text-violet-900 dark:text-violet-200">
+                    Auto-transcribe interpretation (AI)
+                  </span>
+                  <span className="text-muted leading-snug">
+                    No official subtitles for this language. AI will transcribe the audio (~15s) so
+                    Glossary and Dual Transcripts work. May contain minor errors — marked with an{' '}
+                    <strong>AI subtitles</strong> badge.
+                  </span>
+                </span>
+              </label>
+            ) : (
+              <span className="text-muted leading-snug">
+                No official subtitles for this language. AI auto-transcription works on direct audio
+                tracks (like EU Commission videos), not segmented live streams yet.
+              </span>
+            )}
+          </div>
+        )}
 
         {originalSubUrl && interpSubUrl && originalSubUrl === interpSubUrl && (
           <div className="px-2 py-1.5 text-[11px] border border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300">

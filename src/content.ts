@@ -142,6 +142,66 @@ function scanDomMedia(): { metadata: PageMetadata; tracks: DetectedTrack[] } {
     }
   }
 
+  // Scan download links (EU Parliament, EC Audiovisual, Council of the EU expose direct MP3/MP4/VTT links)
+  const linkEls = document.querySelectorAll<HTMLAnchorElement>('a[href]');
+  for (const link of linkEls) {
+    const rawHref = link.getAttribute('href');
+    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
+    if (!/\.(mp3|m4a|aac|mp4|webm|vtt|srt|ttml|m3u8|mpd)(\?|$)/i.test(rawHref)) continue;
+    let absUrl = rawHref;
+    try {
+      absUrl = new URL(rawHref, window.location.href).href;
+    } catch {
+      continue;
+    }
+    const hint = (
+      link.getAttribute('aria-label') ||
+      link.getAttribute('title') ||
+      link.textContent ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    pushTrack(
+      buildDetectedTrack(absUrl, 'dom', {
+        label: hint || undefined,
+      })
+    );
+  }
+
+  // Scan data-* attributes and JSON config scripts for HLS/DASH/subtitle URLs (common in EU players)
+  const dataEls = document.querySelectorAll<HTMLElement>(
+    '[data-src], [data-url], [data-stream], [data-media-url], [data-manifest]'
+  );
+  for (const el of dataEls) {
+    for (const attr of ['data-src', 'data-url', 'data-stream', 'data-media-url', 'data-manifest']) {
+      const val = el.getAttribute(attr);
+      if (!val || val.startsWith('blob:')) continue;
+      if (!/\.(m3u8|mpd|mp3|m4a|mp4|vtt|srt|ttml)(\?|$)/i.test(val)) continue;
+      try {
+        const absUrl = new URL(val, window.location.href).href;
+        pushTrack(buildDetectedTrack(absUrl, 'dom'));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const jsonScripts = document.querySelectorAll<HTMLScriptElement>(
+    'script[type="application/json"], script[type="application/ld+json"]'
+  );
+  const urlRe = /https?:\/\/[^"'\\\s<>]+\.(?:m3u8|mpd|mp3|m4a|vtt|srt|ttml)(?:\?[^"'\\\s<>]*)?/gi;
+  for (const sc of jsonScripts) {
+    const raw = sc.textContent || '';
+    if (!raw || raw.length > 500_000) continue;
+    const unescaped = raw.replace(/\\\//g, '/');
+    let m: RegExpExecArray | null;
+    while ((m = urlRe.exec(unescaped)) !== null) {
+      pushTrack(buildDetectedTrack(m[0], 'dom'));
+    }
+  }
+
   // Also check Performance Resource Timing entries to recover streams loaded before extension opened
   try {
     const perfEntries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];

@@ -1,4 +1,4 @@
-import type { DetectedTrack, TrackFormat, TrackKind } from './types';
+import type { DetectedTrack, PageSourceKind, TrackFormat, TrackKind } from './types';
 
 const LANGUAGE_NAMES: Record<string, string> = {
   en: 'English',
@@ -6,6 +6,9 @@ const LANGUAGE_NAMES: Record<string, string> = {
   fr: 'French',
   fra: 'French',
   fre: 'French',
+  de: 'German',
+  deu: 'German',
+  ger: 'German',
   uk: 'Ukrainian',
   ukr: 'Ukrainian',
   ua: 'Ukrainian',
@@ -15,21 +18,61 @@ const LANGUAGE_NAMES: Record<string, string> = {
   pol: 'Polish',
   es: 'Spanish',
   spa: 'Spanish',
+  it: 'Italian',
+  ita: 'Italian',
+  pt: 'Portuguese',
+  por: 'Portuguese',
+  nl: 'Dutch',
+  nld: 'Dutch',
+  dut: 'Dutch',
+  bg: 'Bulgarian',
+  bul: 'Bulgarian',
+  cs: 'Czech',
+  ces: 'Czech',
+  cze: 'Czech',
+  da: 'Danish',
+  dan: 'Danish',
+  el: 'Greek',
+  ell: 'Greek',
+  gre: 'Greek',
+  et: 'Estonian',
+  est: 'Estonian',
+  fi: 'Finnish',
+  fin: 'Finnish',
+  ga: 'Irish',
+  gle: 'Irish',
+  hr: 'Croatian',
+  hrv: 'Croatian',
+  hu: 'Hungarian',
+  hun: 'Hungarian',
+  lt: 'Lithuanian',
+  lit: 'Lithuanian',
+  lv: 'Latvian',
+  lav: 'Latvian',
+  mt: 'Maltese',
+  mlt: 'Maltese',
+  ro: 'Romanian',
+  ron: 'Romanian',
+  rum: 'Romanian',
+  sk: 'Slovak',
+  slk: 'Slovak',
+  slo: 'Slovak',
+  sl: 'Slovenian',
+  slv: 'Slovenian',
+  sv: 'Swedish',
+  swe: 'Swedish',
   ar: 'Arabic',
   ara: 'Arabic',
   zh: 'Chinese',
   zho: 'Chinese',
   chi: 'Chinese',
-  de: 'German',
-  deu: 'German',
-  ger: 'German',
-  it: 'Italian',
-  ita: 'Italian',
-  pt: 'Portuguese',
-  por: 'Portuguese',
   floor: 'Floor / Original',
   orig: 'Original',
   original: 'Original',
+  vo: 'Original (VO)',
+  or: 'Original (OR)',
+  int: 'Floor / Original',
+  qaa: 'Original / Floor',
   und: 'Original / Undetermined',
 };
 
@@ -74,6 +117,26 @@ const FULL_NAME_TO_CODE: Record<string, string> = {
   portuguese: 'pt',
   português: 'pt',
   portugues: 'pt',
+  dutch: 'nl',
+  nederlands: 'nl',
+  bulgarian: 'bg',
+  czech: 'cs',
+  danish: 'da',
+  greek: 'el',
+  estonian: 'et',
+  finnish: 'fi',
+  irish: 'ga',
+  croatian: 'hr',
+  hungarian: 'hu',
+  lithuanian: 'lt',
+  latvian: 'lv',
+  maltese: 'mt',
+  romanian: 'ro',
+  slovak: 'sk',
+  slovenian: 'sl',
+  swedish: 'sv',
+  floor: 'floor',
+  original: 'orig',
 };
 
 export function extractLanguageCode(url: string, labelHint?: string): string | undefined {
@@ -162,6 +225,7 @@ export interface ClassificationResult {
   kind: TrackKind;
   format: TrackFormat;
   isHlsMaster?: boolean;
+  isDashManifest?: boolean;
 }
 
 export function classifyMediaUrl(rawUrl: string, contentType?: string): ClassificationResult | null {
@@ -198,6 +262,18 @@ export function classifyMediaUrl(rawUrl: string, contentType?: string): Classifi
     !lowerUrl.includes('.js')
   ) {
     return { kind: 'subtitle', format: 'vtt' };
+  }
+
+  // MPEG-DASH manifests (European Parliament, EC Audiovisual, Council of the EU)
+  if (
+    /\.mpd(\?|$)/i.test(lowerUrl) ||
+    lowerType.includes('dash+xml')
+  ) {
+    return {
+      kind: 'audio',
+      format: 'mpd',
+      isDashManifest: true,
+    };
   }
 
   // HLS playlists
@@ -252,13 +328,19 @@ export function buildDetectedTrack(
     language?: string;
     parentUrl?: string;
     isHlsMaster?: boolean;
+    isDashManifest?: boolean;
     contentType?: string;
   }
 ): DetectedTrack | null {
   const normalizedUrl = normalizeTrackUrl(rawUrl);
   const classified =
     options?.kind && options?.format
-      ? { kind: options.kind, format: options.format, isHlsMaster: options.isHlsMaster }
+      ? {
+          kind: options.kind,
+          format: options.format,
+          isHlsMaster: options.isHlsMaster,
+          isDashManifest: options.isDashManifest,
+        }
       : classifyMediaUrl(normalizedUrl, options?.contentType);
 
   if (!classified) return null;
@@ -284,15 +366,29 @@ export function buildDetectedTrack(
     source,
     parentUrl: options?.parentUrl,
     isHlsMaster: options?.isHlsMaster ?? classified.isHlsMaster,
+    isDashManifest: options?.isDashManifest ?? classified.isDashManifest,
     detectedAt: Date.now(),
   };
 }
 
-export function detectPageSource(url: string): 'un-web-tv' | 'generic' {
+export function detectPageSource(url: string): PageSourceKind {
   try {
     const host = new URL(url).hostname.toLowerCase();
     if (host.includes('webtv.un.org') || host.includes('media.un.org') || host.endsWith('.un.org')) {
       return 'un-web-tv';
+    }
+    if (host.includes('europarl.europa.eu')) {
+      return 'eu-parliament';
+    }
+    if (
+      host.includes('audiovisual.ec.europa.eu') ||
+      host.includes('speech-repository.webcloud.ec.europa.eu') ||
+      host.includes('ec.europa.eu')
+    ) {
+      return 'eu-commission';
+    }
+    if (host.includes('consilium.europa.eu')) {
+      return 'eu-council';
     }
   } catch {
     // ignore

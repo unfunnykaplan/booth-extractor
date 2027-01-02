@@ -6,6 +6,7 @@ export type TrackFormat =
   | 'ttml'
   | 'json'
   | 'm3u8'
+  | 'mpd'
   | 'mp4'
   | 'm4a'
   | 'aac'
@@ -14,7 +15,14 @@ export type TrackFormat =
   | 'ogg'
   | 'unknown';
 
-export type TrackSource = 'webRequest' | 'dom' | 'hls-master';
+export type TrackSource = 'webRequest' | 'dom' | 'hls-master' | 'dash-manifest';
+
+export type PageSourceKind =
+  | 'un-web-tv'
+  | 'eu-parliament'
+  | 'eu-commission'
+  | 'eu-council'
+  | 'generic';
 
 export interface DetectedTrack {
   id: string;
@@ -30,13 +38,16 @@ export interface DetectedTrack {
   source: TrackSource;
   parentUrl?: string;
   isHlsMaster?: boolean;
+  isDashManifest?: boolean;
+  /** Ordered segment URLs (init + media) for DASH SegmentTemplate audio tracks */
+  dashSegmentUrls?: string[];
   detectedAt: number;
 }
 
 export interface PageMetadata {
   title: string;
   pageUrl: string;
-  source: 'un-web-tv' | 'generic';
+  source: PageSourceKind;
   meetingInfo?: string;
 }
 
@@ -49,12 +60,13 @@ export interface TabCaptureState {
 
 export interface BoothPayload {
   version: 1;
-  source: 'un-web-tv' | 'generic';
+  source: PageSourceKind;
   title: string;
   pageUrl: string;
   capturedAt: string;
   originalSrt: string;
   interpretationSrt: string;
+  aiSubtitles?: boolean;
   interpretationAudioUrl: string | null;
   originalMediaUrl: string | null;
   sourceLang?: string;
